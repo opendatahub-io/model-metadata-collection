@@ -2,7 +2,7 @@ name: dev.feast/feast-mcp-server
 provider: Feast (LF AI & Data)
 license: apache-2.0
 license_link: https://www.apache.org/licenses/LICENSE-2.0
-description: Feast MCP server — a standalone MCP gateway that proxies a running Feast feature server and/or REST registry server. Exposes online feature retrieval, vector search, push ingestion, and materialization, plus read-only registry discovery and lineage, as MCP tools via the `feast mcp` CLI command.
+description: Feast MCP server — a standalone MCP gateway that proxies a running Feast feature server and/or REST registry server. Exposes online feature retrieval, vector search with metadata filters, push ingestion, direct online writes, and materialization, plus read-only registry discovery and lineage, as MCP tools via the `feast mcp` CLI command.
 readme: |-
     # Feast MCP Server
 
@@ -28,12 +28,18 @@ readme: |-
     ## Features
 
     ### Feature Server Tools (`features_*`, via --feast-url)
-    - **Online Feature Retrieval** — Fetch real-time feature values for a set of entities
-    - **Vector Search** — Similarity search over online document embeddings
-    - **Vector Stores** — List, inspect, and search vector stores (OpenAI-compatible API)
-    - **Push Ingestion** — Push feature data into the online and/or offline store
-    - **Materialization** — Trigger full or incremental materialization
+    - **Online Feature Retrieval** — Fetch real-time feature values for a set of entities, optionally with the feature view version that served each feature
+    - **Vector Search** — Similarity search over online document embeddings, with optional metadata filters
+    - **Vector Stores** — List, inspect, and search vector stores (OpenAI-compatible API), with optional metadata filters and a choice of returned features
+    - **Push Ingestion** — Push feature data into the online and/or offline store through a push source
+    - **Online Writes** — Write rows straight into a feature view in the online store, with no push source needed (for example, agent memory)
+    - **Materialization** — Trigger full or incremental materialization, for a specific feature view version, or as a background job
     - **Health** — Check the health of the upstream feature server
+
+    Metadata filters use comparisons such as
+    `{"type": "eq", "key": "<field>", "value": ...}` (`eq`, `ne`, `gt`, `gte`,
+    `lt`, `lte`, `in`, `nin`), combined with
+    `{"type": "and" | "or", "filters": [...]}`.
 
     ### Registry Tools (`registry_*`, via --registry-url, read-only)
     - **Projects** — List and get projects
@@ -48,6 +54,7 @@ readme: |-
     ### Platform
     - **Multiple Transports** — stdio, http, streamable-http, and sse
     - **Authentication** — `passthrough` (default), `kubernetes` (Token Access Review), or `oidc`. The caller's bearer token is always forwarded upstream, and Feast applies its own permission model.
+    - **TLS** — Serve the HTTP transports over HTTPS, and verify feature and registry servers that use a self-signed or private-CA certificate
     - **Logging** — Text or JSON console logs
     - **Scaling** — Gunicorn workers for the http and streamable-http transports
 
@@ -70,6 +77,8 @@ readme: |-
     - `--config` — Path to `feast_mcp.yaml` (defaults to `./feast_mcp.yaml` if present)
     - `--feast-url` (`FEAST_MCP_FEATURE_SERVER_URL`) — URL of the Feast feature server to proxy; mounts the `features_*` tools
     - `--registry-url` (`FEAST_MCP_REGISTRY_URL`) — URL of the Feast REST registry server to proxy; mounts the `registry_*` tools
+    - `--feast-cert` (`FEAST_MCP_FEATURE_SERVER_CERT`) — CA certificate used to verify an `https://` feature server, for example one with a self-signed certificate. Without it, the default trust store is used.
+    - `--registry-cert` (`FEAST_MCP_REGISTRY_CERT`) — CA certificate used to verify an `https://` registry server
     - `--timeout` (`FEAST_MCP_TIMEOUT`) — HTTP timeout in seconds for upstream calls (default: 30)
 
     **Server:**
@@ -77,6 +86,8 @@ readme: |-
     - `--host` — Bind address for HTTP transports (default: 0.0.0.0). No environment variable.
     - `--port` — Bind port for HTTP transports (default: 8000). No environment variable.
     - `--workers` (`FEAST_MCP_WORKERS`) — Run under gunicorn with this many workers (not supported by sse)
+    - `--tls-cert` (`FEAST_MCP_TLS_CERT`) — TLS certificate for serving the HTTP transports over HTTPS. Must be set together with `--tls-key`.
+    - `--tls-key` (`FEAST_MCP_TLS_KEY`) — TLS private key for `--tls-cert`
 
     **Authentication:**
     - `--auth-mode` (`FEAST_MCP_AUTH_MODE`) — passthrough, kubernetes, or oidc (default: passthrough)
@@ -84,7 +95,7 @@ readme: |-
     - `--oidc-client-id` (`FEAST_MCP_OIDC_CLIENT_ID`) — OIDC client id (required with oidc)
     - `--oidc-client-secret` (`FEAST_MCP_OIDC_CLIENT_SECRET`) — OIDC client secret
     - `--oidc-audience` (`FEAST_MCP_OIDC_AUDIENCE`) — Expected OIDC token audience
-    - `--base-url` (`FEAST_MCP_BASE_URL`) — Public base URL used to build OAuth redirect URIs (default: `http://localhost:<port>`)
+    - `--base-url` (`FEAST_MCP_BASE_URL`) — Public base URL used to build OAuth redirect URIs (default: `http://localhost:<port>`, or `https://localhost:<port>` when `--tls-cert` is set)
 
     **Logging:**
     - `--log-level` (`FEAST_MCP_LOG_LEVEL`) — Log level (default: INFO)
@@ -100,6 +111,8 @@ readme: |-
     - `/mcp` for the http and streamable-http transports
     - `/sse` for the sse transport
     - `GET /health` — unauthenticated health check
+
+    These are served over HTTPS when `--tls-cert` and `--tls-key` are set.
 
     ## Deployment on OpenShift AI
     Deploy using the MCP Lifecycle Operator with the container image. The image
@@ -119,7 +132,13 @@ readme: |-
 
     If the Feast services use Kubernetes authentication (the Feast Operator
     default), MCP clients must send a bearer token.
-version: 1.0.0
+
+    If the Feast services are served over HTTPS with a self-signed or
+    private-CA certificate, mount the CA file into the pod and point
+    `--feast-cert` / `--registry-cert` (or `FEAST_MCP_FEATURE_SERVER_CERT` /
+    `FEAST_MCP_REGISTRY_CERT`) at it. To serve the MCP endpoint itself over
+    HTTPS, mount a certificate and key and set `--tls-cert` and `--tls-key`.
+version: 1.1.0
 transports:
     - stdio
     - http
@@ -160,8 +179,12 @@ tools:
           type: boolean
           description: If true, response keys include the feature view name
           required: false
+        - name: include_feature_view_version_metadata
+          type: boolean
+          description: If true, the response metadata says which feature view version served each feature
+          required: false
     - name: features_search
-      description: Vector similarity search against online document embeddings
+      description: Vector similarity search against online document embeddings, with optional metadata filters
       accessType: read_only
       parameters:
         - name: features
@@ -194,7 +217,15 @@ tools:
           required: false
         - name: api_version
           type: integer
-          description: 'API version for the search endpoint (default: 2)'
+          description: 'API version for the search endpoint (default: 2). Filters need version 2.'
+          required: false
+        - name: filters
+          type: object
+          description: 'Optional metadata filter, applied together with the vector match. A comparison is {"type": "eq"|"ne"|"gt"|"gte"|"lt"|"lte"|"in"|"nin", "key": "<field>", "value": ...}; combine several with {"type": "and"|"or", "filters": [...]}'
+          required: false
+        - name: include_feature_view_version_metadata
+          type: boolean
+          description: If true, the response metadata says which feature view version served each feature
           required: false
     - name: features_list_vector_stores
       description: List all available vector stores
@@ -209,7 +240,7 @@ tools:
           description: Identifier of the vector store
           required: true
     - name: features_vector_store_search
-      description: OpenAI-compatible vector store search
+      description: OpenAI-compatible vector store search, with optional metadata filters and a choice of returned features
       accessType: read_only
       parameters:
         - name: vector_store_id
@@ -223,6 +254,14 @@ tools:
         - name: max_num_results
           type: integer
           description: 'Maximum number of results to return (default: 10)'
+          required: false
+        - name: filters
+          type: object
+          description: 'Optional metadata filter, applied together with the vector match. A comparison is {"type": "eq"|"ne"|"gt"|"gte"|"lt"|"lte"|"in"|"nin", "key": "<field>", "value": ...}; combine several with {"type": "and"|"or", "filters": [...]}'
+          required: false
+        - name: features_to_retrieve
+          type: array
+          description: Feature names to return in each result's attributes (all non-vector features if omitted)
           required: false
     - name: features_push
       description: Push features into the online or offline store
@@ -248,6 +287,26 @@ tools:
           type: boolean
           description: 'Apply on-demand transforms before writing (default: true)'
           required: false
+    - name: features_write_to_online_store
+      description: Write rows straight into a feature view in the online store; unlike push, it targets a feature view by name and needs no push source
+      accessType: read_write
+      parameters:
+        - name: feature_view_name
+          type: string
+          description: Name of the feature view to write to
+          required: true
+        - name: df
+          type: object
+          description: Column-oriented dict representing the DataFrame to write; include the entity columns and the event timestamp column
+          required: true
+        - name: allow_registry_cache
+          type: boolean
+          description: 'Allow using the cached registry (default: true)'
+          required: false
+        - name: transform_on_write
+          type: boolean
+          description: 'Apply on-demand transforms before writing (default: true)'
+          required: false
     - name: features_materialize
       description: Materialize features from the offline store to the online store
       accessType: read_write
@@ -264,6 +323,26 @@ tools:
           type: array
           description: Specific feature views to materialize (all if omitted)
           required: false
+        - name: disable_event_timestamp
+          type: boolean
+          description: Materialize all rows, ignoring event timestamps (start_ts and end_ts are then optional)
+          required: false
+        - name: full_feature_names
+          type: boolean
+          description: Use 'feature_view__feature' names
+          required: false
+        - name: version
+          type: string
+          description: Feature view version to materialize (for example 'v2'); needs exactly one feature view and online feature view versioning
+          required: false
+        - name: async_mode
+          type: boolean
+          description: 'Start the job in the background and return at once with {"status": "accepted", "feature_views": [...]}; use it for jobs that would outlast the MCP request timeout'
+          required: false
+        - name: force
+          type: boolean
+          description: With async_mode, restart feature views stuck in the materializing state instead of failing with HTTP 409
+          required: false
     - name: features_materialize_incremental
       description: Run incremental materialization up to the given timestamp
       accessType: read_write
@@ -275,6 +354,22 @@ tools:
         - name: feature_views
           type: array
           description: Specific feature views to materialize (all if omitted)
+          required: false
+        - name: full_feature_names
+          type: boolean
+          description: Use 'feature_view__feature' names
+          required: false
+        - name: version
+          type: string
+          description: Feature view version to materialize (for example 'v2'); needs exactly one feature view and online feature view versioning
+          required: false
+        - name: async_mode
+          type: boolean
+          description: 'Start the job in the background and return at once with {"status": "accepted", "feature_views": [...]}; use it for jobs that would outlast the MCP request timeout'
+          required: false
+        - name: force
+          type: boolean
+          description: With async_mode, restart feature views stuck in the materializing state instead of failing with HTTP 409
           required: false
     - name: features_health
       description: Check the health of the Feast feature server
@@ -434,8 +529,8 @@ tools:
           required: false
 artifacts:
     - uri: oci://quay.io/opendatahub/odh-feast-mcp:odh-stable
-      createTimeSinceEpoch: "1791983522000"
-      lastUpdateTimeSinceEpoch: "1791983526000"
+      createTimeSinceEpoch: "1796998110000"
+      lastUpdateTimeSinceEpoch: "1796998115000"
 runtimeMetadata:
     defaultArgs:
         - --feast-url
@@ -451,6 +546,14 @@ runtimeMetadata:
     defaultPort: 8000
     mcpPath: /mcp
     optionalEnvironmentVariables:
+        - description: Path to a CA certificate used to verify an https:// feature server (for example one with a self-signed certificate)
+          name: FEAST_MCP_FEATURE_SERVER_CERT
+          required: false
+          type: config
+        - description: Path to a CA certificate used to verify an https:// registry server
+          name: FEAST_MCP_REGISTRY_CERT
+          required: false
+          type: config
         - description: 'HTTP timeout in seconds for upstream calls (default: 30)'
           name: FEAST_MCP_TIMEOUT
           required: false
@@ -461,6 +564,14 @@ runtimeMetadata:
           type: config
         - description: Run under gunicorn with this many workers (not supported by sse)
           name: FEAST_MCP_WORKERS
+          required: false
+          type: config
+        - description: Path to the TLS certificate for serving the HTTP transports over HTTPS (set together with FEAST_MCP_TLS_KEY)
+          name: FEAST_MCP_TLS_CERT
+          required: false
+          type: config
+        - description: Path to the TLS private key for FEAST_MCP_TLS_CERT
+          name: FEAST_MCP_TLS_KEY
           required: false
           type: config
         - description: 'Auth mode: passthrough, kubernetes, or oidc (default: passthrough)'
@@ -509,5 +620,5 @@ runtimeMetadata:
 customProperties:
     architecture:
         metadataType: MetadataStringValue
-        string_value: "[\"amd64\"]"
-lastUpdateTimeSinceEpoch: "1791983526000"
+        string_value: "[\"amd64\",\"arm64\",\"ppc64le\"]"
+lastUpdateTimeSinceEpoch: "1796998115000"
